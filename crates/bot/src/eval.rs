@@ -167,22 +167,19 @@ pub fn analyse(board: &Board) -> BoardAnalysis {
     let over = (max_height - DANGER_BASE).max(0);
     features.max_height = max_height as f64;
     features.height_sq = (over * over) as f64;
-    features.quad_ready = (1..COLUMNS - 1)
-        .filter(|&x| {
-            heights[x] + 4 <= heights[x - 1]
-                && heights[x] + 4 <= heights[x + 1]
-                && (0..heights[x] as usize).all(|row| board.row(row) & (1 << x) != 0)
-        })
-        .count()
-        .min(1) as f64;
-    features.combo_potential = (0..Board::HEIGHT)
-        .filter(|&row| {
-            let mask = board.row(row);
-            mask.count_ones() == 9
-                && (0..COLUMNS).any(|x| mask & (1 << x) == 0 && heights[x] as usize == row + 1)
-        })
-        .count()
-        .min(2) as f64;
+    // A straight I can complete consecutive nearly-full rows from the
+    // column's landing height, including wells flush with either wall.
+    for (x, &height) in heights.iter().enumerate() {
+        let floor = height as usize;
+        let missing_one = Board::FULL_ROW ^ (1 << x);
+        let ready = (floor..(floor + 4).min(Board::HEIGHT))
+            .take_while(|&y| board.row(y) == missing_one)
+            .count();
+        if ready == 4 {
+            features.quad_ready = 1.0;
+        }
+        features.combo_potential = (features.combo_potential + ready as f64).min(2.0);
+    }
     features.danger_height = heights
         .iter()
         .map(|&h| {
@@ -218,7 +215,7 @@ pub fn analyse(board: &Board) -> BoardAnalysis {
         // Bumpiness ignores the pairs that form the main well, so building a
         // well is not punished as bumpiness.
         let touches_well = x == well || x + 1 == well;
-        if !touches_well {
+        if x + 1 < COLUMNS && !touches_well {
             let delta = (height - right).abs();
             features.bumpiness += f64::from(delta);
             features.bumpiness_sq += f64::from(delta * delta);
@@ -1071,6 +1068,8 @@ mod tests {
         }
         let features = features(&board);
         assert_eq!(features.well_depth, 4.0);
+        assert_eq!(features.quad_ready, 1.0);
+        assert_eq!(features.combo_potential, 2.0);
         assert_eq!(features.extra_wells, 0.0);
     }
 
