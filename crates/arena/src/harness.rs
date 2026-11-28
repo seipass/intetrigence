@@ -121,6 +121,9 @@ pub enum BotChoice {
     Baseline,
     /// The real anytime search from `crates/bot`.
     Search(Box<SearchConfig>),
+    /// Human-reference advisor: Honey Cup / Stray Cannon openers, PC solver,
+    /// 7-piece DPC, and midgame template & donation search.
+    Human(Box<SearchConfig>),
 }
 
 #[derive(Clone, Debug)]
@@ -1638,7 +1641,7 @@ pub fn run_match(config: &MatchConfig) -> Result<MatchSummary, String> {
     }
     let build_commit = config.build_commit.clone().or_else(git_short_head);
     let (search_depth, search_width, search_threads) = match &config.bot {
-        BotChoice::Search(search) => (
+        BotChoice::Search(search) | BotChoice::Human(search) => (
             search.depth as u32,
             search.width as u32,
             search.threads as u32,
@@ -1650,6 +1653,7 @@ pub fn run_match(config: &MatchConfig) -> Result<MatchSummary, String> {
     // it, and when the binary was built from the same sources.
     let expected_bot_name = match &config.bot {
         BotChoice::Search(_) => "intetrigence",
+        BotChoice::Human(_) => "intetrigence-human",
         BotChoice::Baseline => "intetrigence-baseline",
     };
     let build_id = crate::BUILD_ID;
@@ -1754,13 +1758,26 @@ pub fn run_match(config: &MatchConfig) -> Result<MatchSummary, String> {
                         bot_config.args.extend(config.weights_note.clone());
                         Box::new(crate::bot_agent::BotAgent::new(bot_config))
                     }
+                    BotChoice::Human(search) => {
+                        let mut bot_config =
+                            crate::bot_agent::BotAgentConfig::human(search.as_ref().clone());
+                        bot_config.commit = build_commit.clone();
+                        bot_config.args.extend(config.weights_note.clone());
+                        Box::new(crate::bot_agent::BotAgent::new(bot_config))
+                    }
                 };
                 let mut opponent: Box<dyn Agent> = if config.self_play {
-                    let BotChoice::Search(search) = &config.bot else {
-                        return Err("--self-play requires --bot search".into());
+                    let mut bot_config = match &config.bot {
+                        BotChoice::Search(search) => {
+                            crate::bot_agent::BotAgentConfig::new(search.as_ref().clone())
+                        }
+                        BotChoice::Human(search) => {
+                            crate::bot_agent::BotAgentConfig::human_alt(search.as_ref().clone())
+                        }
+                        BotChoice::Baseline => {
+                            return Err("--self-play requires --bot search or --bot human".into());
+                        }
                     };
-                    let mut bot_config =
-                        crate::bot_agent::BotAgentConfig::new(search.as_ref().clone());
                     bot_config.commit = git_short_head();
                     bot_config.args.extend(config.weights_note.clone());
                     Box::new(crate::bot_agent::BotAgent::new(bot_config))
@@ -1875,6 +1892,10 @@ pub fn run_match(config: &MatchConfig) -> Result<MatchSummary, String> {
             "The intetrigence search is non-deterministic (anytime, {} thread(s), {} ms): the same seed can produce different games; the replay is the record.",
             search.threads,
             search.budget.as_millis()
+        )),
+        BotChoice::Human(search) => notes.push(format!(
+            "The intetrigence side runs in human-reference mode (Honey Cup / Stray Cannon openers, PC solver, 7-piece DPC, midgame templates & donations; midgame search depth {} width {} over {} thread(s)).",
+            search.depth, search.width, search.threads
         )),
         BotChoice::Baseline => notes.push(
             "The intetrigence side is the in-process baseline, not the search bot.".into(),

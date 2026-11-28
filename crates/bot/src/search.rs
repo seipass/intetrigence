@@ -374,6 +374,7 @@ pub struct Searcher {
     allowed_roots: Option<HashSet<RootMoveKey>>,
     garbage_projection: GarbageProjection,
     last_send: Option<SendHistory>,
+    strategy_diversity: bool,
 }
 
 /// Public history from the last Lab decision, used to value clustered sends.
@@ -407,6 +408,7 @@ impl Searcher {
             movegen: Movegen::new(),
             allowed_roots: None,
             last_send: None,
+            strategy_diversity: false,
             garbage_projection: GarbageProjection::Stop,
         }
     }
@@ -415,6 +417,13 @@ impl Searcher {
     #[must_use]
     pub fn with_garbage_projection(mut self, projection: GarbageProjection) -> Self {
         self.garbage_projection = projection;
+        self
+    }
+
+    /// Reserve part of the beam for distinct chain, hold, and stack states.
+    #[must_use]
+    pub fn with_strategy_diversity(mut self) -> Self {
+        self.strategy_diversity = true;
         self
     }
 
@@ -777,7 +786,13 @@ impl Searcher {
             if level == 0 {
                 self.retain_roots(&mut children);
             }
-            let next = commit(&mut arena, children, width, &mut transposition);
+            let next = commit(
+                &mut arena,
+                children,
+                width,
+                &mut transposition,
+                self.strategy_diversity,
+            );
             if next.is_empty() {
                 break;
             }
@@ -906,7 +921,13 @@ impl Searcher {
                 if level == 0 {
                     self.retain_roots(&mut children);
                 }
-                let next = commit(&mut arena, children, width, &mut transposition);
+                let next = commit(
+                    &mut arena,
+                    children,
+                    width,
+                    &mut transposition,
+                    self.strategy_diversity,
+                );
                 if next.is_empty() {
                     break;
                 }
@@ -1176,6 +1197,7 @@ fn commit(
     children: Vec<Child>,
     width: usize,
     transposition: &mut HashMap<u64, f64>,
+    strategy_diversity: bool,
 ) -> Vec<u32> {
     // Sort small keys rather than the ~300-byte children: the merge is the
     // only serial part of a level, and moving structs dominated it.
@@ -1265,6 +1287,35 @@ fn commit(
         }
         false
     };
+    if strategy_diversity && width >= 16 {
+        order.sort_unstable_by(cmp);
+        let mut buckets = HashMap::new();
+        let mut seen = HashSet::new();
+        let mut reserve = Vec::with_capacity(width / 3);
+        for &entry in &order {
+            let child = &children[entry.3 as usize];
+            if child.terminal || !seen.insert(child.key) {
+                continue;
+            }
+            let bucket = (
+                child.context.b2b_streak.min(8),
+                child.context.combo.min(3),
+                child.hold,
+                child.board.height() / 3,
+            );
+            let used = buckets.entry(bucket).or_insert(0);
+            if *used < 2 {
+                *used += 1;
+                reserve.push(entry);
+                if reserve.len() == width / 3 {
+                    break;
+                }
+            }
+        }
+        push_slice(&reserve);
+        push_slice(&order);
+        return beam;
+    }
     let prefix = (width * 4).min(order.len());
     if prefix < order.len() {
         order.select_nth_unstable_by(prefix, cmp);
@@ -1934,9 +1985,55 @@ mod tests {
             vec![make(5.0), make(3.0)],
             8,
             &mut transposition,
+            false,
         );
         assert_eq!(beam.len(), 1);
         assert_eq!(arena[beam[0] as usize].value, 5.0);
+    }
+
+    #[test]
+    fn strategy_diversity_preserves_a_distinct_hold_below_the_cutoff() {
+        let board = Board::new();
+        let root = root_record(
+            &root(board.clone(), PieceKind::I, &[PieceKind::O]),
+            spawn_piece(PieceKind::I),
+            true,
+            false,
+        );
+        let placement = crate::movegen::generate(&board, PieceKind::I).remove(0);
+        let children: Vec<_> = (0..=16)
+            .map(|sent_total| {
+                let hold = (sent_total == 16).then_some(PieceKind::T);
+                let context = EvalContext {
+                    sent_total,
+                    ..EvalContext::default()
+                };
+                Child {
+                    parent: 0,
+                    piece: PieceKind::I,
+                    hold_used: false,
+                    placement,
+                    board: board.clone(),
+                    active: Some(spawn_piece(PieceKind::O)),
+                    terminal: false,
+                    next: 1,
+                    hold,
+                    context,
+                    pressure: 0,
+                    reward: 0.0,
+                    value: f64::from(16 - sent_total),
+                    key: state_key(&board, 1, hold, &context),
+                }
+            })
+            .collect();
+
+        let mut arena = vec![root];
+        let beam = commit(&mut arena, children, 16, &mut HashMap::new(), true);
+        assert_eq!(beam.len(), 16);
+        assert!(
+            beam.iter()
+                .any(|&id| arena[id as usize].hold == Some(PieceKind::T))
+        );
     }
 
     #[test]
@@ -2003,6 +2100,7 @@ mod tests {
             vec![make(1, true, 5.0), make(2, false, 3.0)],
             1,
             &mut HashMap::new(),
+            false,
         );
         let mut leaves = Vec::new();
         collect_terminal_nodes(&arena, &mut beam, &mut leaves);

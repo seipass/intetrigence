@@ -13,8 +13,8 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use intetrigence_bot::{
-    EvalContext, Movegen, Placement as BotPlacement, RootState, SearchConfig, SearchTiming,
-    Searcher, unique_by_cells,
+    EvalContext, HumanAdvisor, HumanAdvisorConfig, Movegen, Placement as BotPlacement, RootState,
+    SearchConfig, SearchTiming, Searcher, unique_by_cells,
 };
 use intetrigence_core::{Board, ClearInput, PieceKind, compute_attack};
 
@@ -26,6 +26,12 @@ use crate::engine::View;
 #[derive(Clone, Debug)]
 pub struct BotAgentConfig {
     pub search: SearchConfig,
+    /// When true, uses [`HumanAdvisor`] (Honey Cup / Stray Cannon openers,
+    /// exact PC solver, 7-piece DPC, and midgame template & donation search).
+    pub human_mode: bool,
+    /// When true in human mode, prefers Stray Cannon & mirrored opener/DPC
+    /// orientations (used by slot 1 in `--self-play` for authentic variety).
+    pub alt_book_style: bool,
     pub name: String,
     pub version: String,
     pub commit: Option<String>,
@@ -46,6 +52,8 @@ impl BotAgentConfig {
         };
         Self {
             search,
+            human_mode: false,
+            alt_book_style: false,
             name: "intetrigence".into(),
             version: env!("CARGO_PKG_VERSION").into(),
             commit: None,
@@ -62,11 +70,27 @@ impl BotAgentConfig {
             ],
         }
     }
+
+    pub fn human(search: SearchConfig) -> Self {
+        let mut cfg = Self::new(search);
+        cfg.human_mode = true;
+        cfg.name = "intetrigence-human".into();
+        cfg.args.push("style=human".into());
+        cfg
+    }
+
+    pub fn human_alt(search: SearchConfig) -> Self {
+        let mut cfg = Self::human(search);
+        cfg.alt_book_style = true;
+        cfg.args.push("book=alt".into());
+        cfg
+    }
 }
 
 pub struct BotAgent {
     config: BotAgentConfig,
     searcher: Searcher,
+    advisor: Option<HumanAdvisor>,
     movegen: Movegen,
     think_times: Vec<f64>,
     clutch_fallbacks: u64,
@@ -77,8 +101,16 @@ pub struct BotAgent {
 
 impl BotAgent {
     pub fn new(config: BotAgentConfig) -> Self {
+        let advisor = config.human_mode.then(|| {
+            HumanAdvisor::new(HumanAdvisorConfig {
+                search: config.search.clone(),
+                alt_book_style: config.alt_book_style,
+                ..HumanAdvisorConfig::default()
+            })
+        });
         Self {
             searcher: Searcher::new(config.search.clone()),
+            advisor,
             config,
             movegen: Movegen::new(),
             think_times: Vec::new(),
@@ -223,6 +255,9 @@ impl Agent for BotAgent {
 
     fn begin_round(&mut self, _context: &RoundContext) -> Result<(), AgentError> {
         self.searcher = Searcher::new(self.config.search.clone());
+        if let Some(advisor) = &mut self.advisor {
+            advisor.reset();
+        }
         self.movegen = Movegen::new();
         self.think_times.clear();
         self.clutch_fallbacks = 0;
@@ -250,30 +285,60 @@ impl Agent for BotAgent {
         let mut aborted = false;
         let timing =
             SearchTiming::from_queue(view.frame, view.frames_per_turn, &view.garbage_packets);
-        match self
-            .searcher
-            .search_timed_from(&root, view.active, view.can_hold, &timing)
-        {
-            Some(result) => {
-                self.searches += 1;
-                self.nodes_total += result.nodes;
-                let elapsed_ms = result.elapsed.as_secs_f64() * 1000.0;
-                self.extra_ms_total += elapsed_ms;
-                nodes = Some(result.nodes);
-                extra_ms = Some(elapsed_ms);
-                depth = Some(result.depth as u32);
-                width = Some(result.width as u32);
-                fallback = result.fallback;
-                aborted = result.aborted;
-                for candidate in &result.candidates {
-                    let mut converted = Self::candidate(view, &candidate.first.placement);
-                    converted.used_hold = Some(candidate.first.hold);
-                    candidates.push(converted);
+        if let Some(advisor) = &mut self.advisor {
+            match advisor.decide(&root, view.active, view.can_hold, Some(&timing)) {
+                Some(dec) => {
+                    self.searches += 1;
+                    self.nodes_total += dec.nodes;
+                    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    self.extra_ms_total += elapsed_ms;
+                    nodes = Some(dec.nodes);
+                    extra_ms = Some(elapsed_ms);
+                    depth = Some(dec.depth as u32);
+                    width = Some(dec.width as u32);
+                    fallback = false;
+                    let mut best_cand = Self::candidate(view, &dec.best.placement);
+                    best_cand.used_hold = Some(dec.best.hold);
+                    candidates.push(best_cand);
+                    for candidate in &dec.candidates {
+                        if candidate.first == dec.best {
+                            continue;
+                        }
+                        let mut converted = Self::candidate(view, &candidate.first.placement);
+                        converted.used_hold = Some(candidate.first.hold);
+                        candidates.push(converted);
+                    }
+                }
+                None => {
+                    self.clutch_fallbacks += 1;
                 }
             }
-            None => {
-                // The search returned no candidates. Try the unpruned roots.
-                self.clutch_fallbacks += 1;
+        } else {
+            match self
+                .searcher
+                .search_timed_from(&root, view.active, view.can_hold, &timing)
+            {
+                Some(result) => {
+                    self.searches += 1;
+                    self.nodes_total += result.nodes;
+                    let elapsed_ms = result.elapsed.as_secs_f64() * 1000.0;
+                    self.extra_ms_total += elapsed_ms;
+                    nodes = Some(result.nodes);
+                    extra_ms = Some(elapsed_ms);
+                    depth = Some(result.depth as u32);
+                    width = Some(result.width as u32);
+                    fallback = result.fallback;
+                    aborted = result.aborted;
+                    for candidate in &result.candidates {
+                        let mut converted = Self::candidate(view, &candidate.first.placement);
+                        converted.used_hold = Some(candidate.first.hold);
+                        candidates.push(converted);
+                    }
+                }
+                None => {
+                    // The search returned no candidates. Try the unpruned roots.
+                    self.clutch_fallbacks += 1;
+                }
             }
         }
         self.append_fallback(view, &mut candidates);
@@ -398,5 +463,36 @@ mod tests {
             engine.adopt(0, &suggestion, true).unwrap().candidate_index,
             0
         );
+    }
+
+    #[test]
+    fn human_mode_round_verifies_zero_mismatches() {
+        use crate::baseline::BaselineBot;
+        use crate::referee::{RoundConfig, run_round};
+        use crate::replay::{verify_replay, write_replay};
+        use intetrigence_bot::Weights;
+
+        let mut bot = BotAgent::new(BotAgentConfig::human(SearchConfig {
+            depth: 4,
+            width: 32,
+            max_width: 32,
+            threads: 2,
+            deterministic: true,
+            weights: Weights::human_reference(),
+            ..SearchConfig::default()
+        }));
+        let mut opp = BaselineBot::new();
+        let mut cfg = RoundConfig::new(30_001, Sheet::A);
+        cfg.turn_cap = 35;
+        cfg.frames_per_turn = 12;
+        let mut agents: [&mut dyn Agent; 2] = [&mut bot, &mut opp];
+        let report = run_round(&cfg, &mut agents).expect("round runs cleanly");
+        let tmp = std::env::temp_dir().join("intetrigence-human-mode-test.jsonl");
+        write_replay(&tmp, &report.records).expect("write replay");
+        let verify = verify_replay(&tmp).expect("verify replay");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(verify.ok, "replay verification failed: {:?}", verify.mismatches);
+        assert!(verify.mismatches.is_empty());
+        assert!(verify.placements >= 20);
     }
 }

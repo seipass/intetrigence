@@ -18,7 +18,9 @@ use intetrigence_arena::harness::{
     AttaxConfig, BotChoice, MatchConfig, TbpOpponentConfig, apply_weight_overrides, load_audits,
     now_stamp, parse_weight_overrides, run_match, summarize, verify_all,
 };
-use intetrigence_arena::render::{RenderOptions, render_replay};
+use intetrigence_arena::render::{
+    RenderOptions, SeriesRenderOptions, render_replay, render_replay_series,
+};
 use intetrigence_arena::replay::verify_replay;
 use intetrigence_arena::s2lab_render::{S2LabRenderOptions, render_s2lab_games};
 use intetrigence_bot::SearchConfig;
@@ -34,8 +36,10 @@ fn main() {
         "verify" => cmd_verify(&args[1..]),
         "report" => cmd_report(&args[1..]),
         "render" => cmd_render(&args[1..]),
+        "render-series" => cmd_render_series(&args[1..]),
         "render-s2lab" => cmd_render_s2lab(&args[1..]),
         "reclassify" => cmd_reclassify(&args[1..]),
+        "human-demo" => cmd_human_demo(&args[1..]),
         "-h" | "--help" | "help" => {
             usage();
             Ok(())
@@ -50,7 +54,11 @@ fn main() {
 
 fn usage() {
     eprintln!(
-        "usage:\n  arena match  [--out DIR] [--seeds 1001,1002,...] [--sheets A,B]\n               [--turns 1000] [--frames 12] [--timeout 30]\n               [--attax DIR] [--bun bun] [--no-attax]\n  arena verify <replay.jsonl | match-dir>\n  arena report <match-dir>\n  arena render --replay <replay.jsonl> --out <video.mp4> [--fps 60]\n  arena render-s2lab --games <games.jsonl> --out <video.mp4>\n               [--fps 30] [--width 854] [--height 480]\n               [--title 1] [--end-card 3] [--max-games N] [--start-game N]\n               [--resume] [--keep-segments] [--segment-dir DIR]"
+        "usage:\n  arena match  [--out DIR] [--seeds 1001,1002,...] [--sheets A,B]\n               [--bot baseline|search|human] [--turns 1000] [--frames 12]\n               [--timeout 30] [--attax DIR] [--bun bun] [--no-attax]\n  arena human-demo [--seed N] [--turns N] [--preview N]\n               [--depth N] [--width N] [--garbage-every N] [--garbage-rows N] [--board]\n  arena verify <replay.jsonl | match-dir>\n  arena report <match-dir>\n  arena render --replay <replay.jsonl> --out <video.mp4> [--fps 60] [--turn-frames N]
+  arena render-series --dir <match-dir> --out <video.mp4>
+               [--fps 30] [--width 1280] [--height 720] [--turn-frames 12]
+               [--title 1.5] [--end-card 2.5] [--outro 4.0]
+               [--max-games N] [--start-game N] [--resume] [--keep-segments] [--segment-dir DIR]\n  arena render-s2lab --games <games.jsonl> --out <video.mp4>\n               [--fps 30] [--width 854] [--height 480]\n               [--title 1] [--end-card 3] [--max-games N] [--start-game N]\n               [--resume] [--keep-segments] [--segment-dir DIR]"
     );
 }
 
@@ -405,7 +413,24 @@ fn cmd_match(args: &[String]) -> Result<(), String> {
                 .collect();
             BotChoice::Search(Box::new(search))
         }
-        other => return Err(format!("unknown --bot `{other}` (baseline|search)")),
+        "human" => {
+            let mut search = SearchConfig {
+                budget: Duration::from_millis(ms),
+                threads,
+                depth,
+                width,
+                max_width: width,
+                deterministic,
+                weights: intetrigence_bot::Weights::human_reference(),
+            };
+            apply_weight_overrides(&mut search.weights, &weight_overrides)?;
+            config.weights_note = weight_overrides
+                .iter()
+                .map(|(key, value)| format!("--weights {key}={value}"))
+                .collect();
+            BotChoice::Human(Box::new(search))
+        }
+        other => return Err(format!("unknown --bot `{other}` (baseline|search|human)")),
     };
     let _measurement =
         intetrigence_arena::measurement_lock::MeasurementLock::acquire("arena match")?;
@@ -635,6 +660,14 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
                     .map_err(|error| format!("--end-card: {error}"))?;
                 index += 2;
             }
+            "--turn-frames" => {
+                options.frames_per_turn = Some(
+                    value(1)?
+                        .parse()
+                        .map_err(|error| format!("--turn-frames: {error}"))?,
+                );
+                index += 2;
+            }
             "--max-turns" => {
                 options.max_turns = Some(
                     value(1)?
@@ -663,6 +696,124 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
             "reason": report.reason,
             "forfeit_cause": report.forfeit_cause,
             "verified": report.verified,
+        })
+    );
+    Ok(())
+}
+
+fn cmd_render_series(args: &[String]) -> Result<(), String> {
+    let mut dir: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut options = SeriesRenderOptions::default();
+    let mut index = 0;
+    while index < args.len() {
+        let flag = args[index].clone();
+        let value = |offset: usize| -> Result<String, String> {
+            args.get(index + offset)
+                .cloned()
+                .ok_or_else(|| format!("{flag} needs a value"))
+        };
+        match flag.as_str() {
+            "--dir" => {
+                dir = Some(PathBuf::from(value(1)?));
+                index += 2;
+            }
+            "--out" => {
+                out = Some(PathBuf::from(value(1)?));
+                index += 2;
+            }
+            "--fps" => {
+                options.fps = value(1)?
+                    .parse()
+                    .map_err(|error| format!("--fps: {error}"))?;
+                index += 2;
+            }
+            "--width" => {
+                options.width = value(1)?
+                    .parse()
+                    .map_err(|error| format!("--width: {error}"))?;
+                index += 2;
+            }
+            "--height" => {
+                options.height = value(1)?
+                    .parse()
+                    .map_err(|error| format!("--height: {error}"))?;
+                index += 2;
+            }
+            "--turn-frames" => {
+                options.frames_per_turn = Some(
+                    value(1)?
+                        .parse()
+                        .map_err(|error| format!("--turn-frames: {error}"))?,
+                );
+                index += 2;
+            }
+            "--title" => {
+                options.title_seconds = value(1)?
+                    .parse()
+                    .map_err(|error| format!("--title: {error}"))?;
+                index += 2;
+            }
+            "--end-card" => {
+                options.end_card_seconds = value(1)?
+                    .parse()
+                    .map_err(|error| format!("--end-card: {error}"))?;
+                index += 2;
+            }
+            "--outro" => {
+                options.outro_seconds = value(1)?
+                    .parse()
+                    .map_err(|error| format!("--outro: {error}"))?;
+                index += 2;
+            }
+            "--max-games" => {
+                options.max_games = Some(
+                    value(1)?
+                        .parse()
+                        .map_err(|error| format!("--max-games: {error}"))?,
+                );
+                index += 2;
+            }
+            "--start-game" => {
+                options.start_game = value(1)?
+                    .parse()
+                    .map_err(|error| format!("--start-game: {error}"))?;
+                index += 2;
+            }
+            "--segment-dir" => {
+                options.segment_dir = Some(PathBuf::from(value(1)?));
+                index += 2;
+            }
+            "--resume" => {
+                options.resume = true;
+                index += 1;
+            }
+            "--keep-segments" => {
+                options.keep_segments = true;
+                index += 1;
+            }
+            other => return Err(format!("unknown render-series flag `{other}`")),
+        }
+    }
+    let dir = dir.ok_or_else(|| "render-series needs --dir <match-dir>".to_string())?;
+    let out = out.ok_or_else(|| "render-series needs --out <video.mp4>".to_string())?;
+    let report = render_replay_series(&dir, &out, &options)?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "games": report.games,
+            "verified_games": report.verified_games,
+            "frames": report.frames,
+            "duration_seconds": report.duration_seconds,
+            "score": report.score,
+            "draws": report.draws,
+            "total_turns": report.total_turns,
+            "total_tsd": report.total_tsd,
+            "total_tst": report.total_tst,
+            "total_quad": report.total_quad,
+            "total_pc": report.total_pc,
+            "output": report.output.display().to_string(),
+            "segments": report.segments.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
         })
     );
     Ok(())
@@ -969,5 +1120,230 @@ fn cmd_reclassify(args: &[String]) -> Result<(), String> {
         serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
     );
     println!("wrote {}", out.display());
+    Ok(())
+}
+
+fn cmd_human_demo(args: &[String]) -> Result<(), String> {
+    use intetrigence_bot::{
+        EvalContext, HumanAdvisor, HumanAdvisorConfig, RootState, SearchConfig, StrategyPhase,
+        Weights,
+    };
+    use intetrigence_core::{Action, Board, ClearInput, Game, PieceKind, S2Scoring, SpinType};
+    use std::collections::BTreeMap;
+
+    let mut seed = 30_001u64;
+    let mut turns = 50usize;
+    let mut preview_len = 5usize;
+    let mut depth = 6usize;
+    let mut width = 64usize;
+    let mut garbage_every = 0usize;
+    let mut garbage_rows = 2usize;
+    let mut show_board = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let next = |off: usize| -> Result<String, String> {
+            args.get(i + off)
+                .cloned()
+                .ok_or_else(|| format!("{flag} needs a value"))
+        };
+        match flag {
+            "--seed" => {
+                seed = next(1)?.parse().map_err(|e| format!("--seed: {e}"))?;
+                i += 2;
+            }
+            "--turns" => {
+                turns = next(1)?.parse().map_err(|e| format!("--turns: {e}"))?;
+                i += 2;
+            }
+            "--preview" => {
+                preview_len = next(1)?.parse().map_err(|e| format!("--preview: {e}"))?;
+                i += 2;
+            }
+            "--depth" => {
+                depth = next(1)?.parse().map_err(|e| format!("--depth: {e}"))?;
+                i += 2;
+            }
+            "--width" => {
+                width = next(1)?.parse().map_err(|e| format!("--width: {e}"))?;
+                i += 2;
+            }
+            "--garbage-every" => {
+                garbage_every = next(1)?
+                    .parse()
+                    .map_err(|e| format!("--garbage-every: {e}"))?;
+                i += 2;
+            }
+            "--garbage-rows" => {
+                garbage_rows = next(1)?
+                    .parse()
+                    .map_err(|e| format!("--garbage-rows: {e}"))?;
+                i += 2;
+            }
+            "--board" => {
+                show_board = true;
+                i += 1;
+            }
+            other => return Err(format!("unknown flag `{other}`")),
+        }
+    }
+
+    let mut game = Game::new(seed);
+    let mut scoring = S2Scoring::new();
+    let mut advisor = HumanAdvisor::new(HumanAdvisorConfig {
+        search: SearchConfig {
+            depth,
+            width,
+            max_width: width,
+            threads: 4,
+            deterministic: true,
+            weights: Weights::human_reference(),
+            ..SearchConfig::default()
+        },
+        ..HumanAdvisorConfig::default()
+    });
+
+    let mut sent_total = 0u32;
+    let mut tsts = 0u32;
+    let mut tsds = 0u32;
+    let mut tss = 0u32;
+    let mut quads = 0u32;
+    let mut pcs = 0u32;
+    let mut phase_counts: BTreeMap<String, u32> = BTreeMap::new();
+
+    println!(
+        "=== intetrigence Human-Reference Demo (seed={seed}, turns={turns}, NEXT={preview_len}, d{depth} w{width}) ==="
+    );
+    for turn in 0..turns {
+        if game.is_over() {
+            println!("-- TopOut at turn {turn} --");
+            break;
+        }
+        if garbage_every > 0 && turn > 0 && turn % garbage_every == 0 {
+            let hole = ((seed as usize + turn * 3) % 10) as u8;
+            let holes = vec![hole; garbage_rows];
+            let _ = game.insert_garbage(&holes);
+            println!("  [ゴミ挿入] +{garbage_rows}行 (穴: {}列目)", hole + 1);
+            if game.is_over() {
+                println!("-- TopOut on garbage at turn {turn} --");
+                break;
+            }
+        }
+        let Some(active) = game.active() else { break };
+        let preview = game.preview(preview_len);
+        let root = RootState {
+            board: game.board().clone(),
+            current: active.kind,
+            preview: preview.clone(),
+            hold: game.held_piece(),
+            context: EvalContext {
+                multiplier: 1.0,
+                b2b_streak: scoring.state.b2b_streak,
+                combo: scoring.state.combo,
+                pieces_placed: game.stats().pieces_placed,
+                incoming: 0,
+                arrived: 0,
+                sent_total,
+                received_total: game.stats().garbage_lines_received,
+                t_slot: 0,
+            },
+        };
+        let Some(dec) = advisor.decide(&root, active, game.can_hold(), None) else {
+            println!("-- No legal move at turn {turn} --");
+            break;
+        };
+
+        let phase_key = match dec.phase {
+            StrategyPhase::Opener(f) => format!("開幕: {}", f.japanese_name()),
+            StrategyPhase::PerfectClear => "パフェ (PC)".to_string(),
+            StrategyPhase::Dpc(f) => format!("DPC: {}", f.japanese_name()),
+            StrategyPhase::Midgame(Some(p)) => format!("中盤: {}", p.japanese_name()),
+            StrategyPhase::Midgame(None) => "中盤: 地形整備".to_string(),
+            StrategyPhase::Defense => "防衛/掘り".to_string(),
+        };
+        *phase_counts.entry(phase_key).or_default() += 1;
+
+        if dec.best.hold {
+            game.apply(Action::Hold);
+        }
+        for &act in dec.best.placement.actions.as_slice() {
+            game.apply(act);
+        }
+        let clear = game.last_clear().unwrap_or_default();
+        let spin = dec.best.placement.spin;
+        let atk = scoring.score(ClearInput {
+            lines: clear.lines,
+            spin,
+            combo: 0,
+            b2b_streak: 0,
+            perfect_clear: clear.perfect_clear,
+            garbage_cleared: u32::from(clear.garbage_lines),
+            multiplier: 1.0,
+        });
+        sent_total += atk.total;
+        if clear.perfect_clear {
+            pcs += 1;
+        }
+        if dec.best.piece == PieceKind::T && spin == SpinType::Full {
+            match clear.lines {
+                3 => tsts += 1,
+                2 => tsds += 1,
+                1 => tss += 1,
+                _ => {}
+            }
+        } else if clear.lines == 4 {
+            quads += 1;
+        }
+
+        let hold_tag = if dec.best.hold { "H+" } else { "" };
+        let clear_tag = if clear.perfect_clear {
+            format!(" ★PC! (+{}atk)", atk.total)
+        } else if clear.lines > 0 {
+            format!(" [{}L/{:?} +{}atk]", clear.lines, spin, atk.total)
+        } else {
+            String::new()
+        };
+        println!(
+            "T{:02} {}{:?} ({:?} x={} y={}) | {}{}",
+            turn + 1,
+            hold_tag,
+            dec.best.piece,
+            dec.best.placement.piece.rotation,
+            dec.best.placement.piece.x,
+            dec.best.placement.piece.y,
+            dec.label,
+            clear_tag,
+        );
+        if show_board {
+            let b = game.board();
+            let h = b.height().max(4);
+            for y in (0..h).rev() {
+                let mut line = String::with_capacity(12);
+                line.push_str("    |");
+                for x in 0..Board::WIDTH {
+                    let ch = match b.cell(x, y) {
+                        intetrigence_core::Cell::Empty => '.',
+                        intetrigence_core::Cell::Block => '#',
+                        intetrigence_core::Cell::Garbage => 'G',
+                    };
+                    line.push(ch);
+                }
+                line.push('|');
+                println!("{line}");
+            }
+        }
+    }
+    let placed = game.stats().pieces_placed.max(1);
+    println!("\n=== Summary ===");
+    println!(
+        "Placed: {placed}, Lines: {}, Attack: {sent_total} ({:.2} atk/piece), TST: {tsts}, TSD: {tsds}, TSS: {tss}, Quad: {quads}, PC: {pcs}",
+        game.stats().lines_cleared,
+        f64::from(sent_total) / f64::from(placed)
+    );
+    println!("Pattern breakdown:");
+    for (k, v) in phase_counts {
+        println!("  {v:3}x {k}");
+    }
     Ok(())
 }

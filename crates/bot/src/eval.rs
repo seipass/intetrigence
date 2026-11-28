@@ -421,6 +421,22 @@ pub struct Weights {
     pub well_center_penalty: f64,
     pub downstack_urgency: f64,
     pub b2b_keep_mult: f64,
+
+    // Human-reference midgame template, donation, and clean-play terms.
+    // All default to 0.0 so existing SOTA profiles are completely unchanged.
+    /// Value per unit of `MidgameReport::pattern_score` (donations & multi-T cannons).
+    pub midgame_pattern: f64,
+    /// Value per unit of `MidgameReport::setup_potential` (uncapped TST/STSD/DT/STMB bases).
+    pub midgame_setup: f64,
+    /// Value per unit of `MidgameReport::stack_style_score` (LST / ST / 6-3 / 9-0).
+    pub stack_style: f64,
+    /// Relief factor `[0.0, 1.0]` forgiving temporary holes/cover dissolved by a
+    /// clean donation or multi-T setup.
+    pub donation_hole_relief: f64,
+    /// Penalty per cell of checkerboard parity imbalance (negative is bad).
+    pub parity: f64,
+    /// Extra penalty for unnatural non-T All-Mini+ spins (S/Z/J/L/I spins).
+    pub non_t_mini_penalty: f64,
 }
 
 impl Default for Weights {
@@ -504,6 +520,96 @@ impl Default for Weights {
             well_center_penalty: 0.0,
             downstack_urgency: 0.0,
             b2b_keep_mult: 1.0,
+
+            midgame_pattern: 0.0,
+            midgame_setup: 0.0,
+            stack_style: 0.0,
+            donation_hole_relief: 0.0,
+            parity: 0.0,
+            non_t_mini_penalty: 0.0,
+        }
+    }
+}
+
+impl Weights {
+    /// Human-reference evaluation profile: prioritizes clean midgame templates
+    /// (STSD, Fractal, DT, C-Spin/TD, Imperial Cross, King Crimson, Trinity,
+    /// Cut Copy, Yoshihiro SD), clean donations (STMB Cave, Shachiku Train,
+    /// Kaidan, Well & Downstack Donations), clean stacking styles (LST / 6-3 /
+    /// 9-0 + checkerboard parity), and human-reproducible execution while
+    /// preserving strong S2 B2B/Surge/defense fundamentals.
+    pub fn human_reference() -> Self {
+        Self {
+            max_height: -3.0,
+            height_sq: 0.0,
+            danger_height: -13.0,
+            race: 1.0,
+            defense: 18.0,
+            risk_base: 8.0,
+            risk_span: 8.0,
+            risk_floor: 0.12,
+            quad_ready: 34.0,
+            opener_clear: 0.0,
+            combo_state: 14.0,
+            combo_potential: 6.0,
+            holes: -24.0,
+            hole_cover: -7.0,
+            hole_rows: -18.0,
+            bumpiness: -3.2,
+            bumpiness_sq: -1.0,
+            row_transitions: -3.0,
+            well_depth: 10.0,
+            extra_wells: -16.0,
+            t_slot: [0.0, 22.0, 84.0],
+            danger_projected: -14.0,
+            stack_exposure: 6.0,
+            garbage_rows: -7.0,
+
+            attack: 28.0,
+            root_sent: 0.0,
+            clear: [
+                [0.0, -14.0, -8.0, -4.0, 24.0],
+                [0.0, 0.0, 12.0, 20.0, 36.0],
+                [0.0, 22.0, 48.0, 72.0, 80.0],
+            ],
+            perfect_clear: 220.0,
+            b2b_break: -42.0,
+            b2b_stock: 16.0,
+            margin_stock: 0.0,
+            wasted_t: -28.0,
+            surge_charge: 18.0,
+            surge_exponent: 1.0,
+            surge_hold_penalty: 0.0,
+            tsd_bonus: 28.0,
+            mini_penalty: -4.0,
+            combo: 4.0,
+            opener_attack: 10.0,
+            garbage_clear: 22.0,
+            survival: true,
+            survival_line: 14.0,
+            incoming: 5.0,
+            softdrop: -0.35,
+
+            discount: 0.96,
+            garbage_cover: -12.0,
+            center_height: -2.5,
+            col_transitions: -2.2,
+            t_slot_open_ratio: 0.4,
+            cancel_bonus: 12.0,
+            hold_t_bonus: 14.0,
+            hold_i_bonus: 10.0,
+            height_mult_scale: 0.4,
+            surge_cashout_bonus: 6.0,
+            well_center_penalty: -8.0,
+            downstack_urgency: -1.6,
+            b2b_keep_mult: 0.35,
+
+            midgame_pattern: 88.0,
+            midgame_setup: 36.0,
+            stack_style: 24.0,
+            donation_hole_relief: 1.0,
+            parity: -1.4,
+            non_t_mini_penalty: -16.0,
         }
     }
 }
@@ -646,6 +752,26 @@ pub fn apply_placement(
     }
     if placement.spin == SpinType::Mini {
         value += weights.mini_penalty;
+        // A non-T mini that sends attack advances B2B while keeping a T for
+        // later. Charge the execution penalty only when it sends nothing.
+        if placement.piece.kind != PieceKind::T && attack.total == 0 {
+            value += weights.non_t_mini_penalty;
+        }
+    }
+    if weights.softdrop != 0.0 && weights.midgame_pattern > 0.0 {
+        // Penalize unnecessary deep soft drops on plain non-spin placements
+        // while keeping T-Spins and donations free to soft-drop in cleanly.
+        if placement.spin == SpinType::None {
+            let sd = placement
+                .actions
+                .as_slice()
+                .iter()
+                .filter(|&&a| a == intetrigence_core::Action::SoftDrop)
+                .count();
+            if sd > 0 {
+                value += weights.softdrop * sd as f64;
+            }
+        }
     }
     if clear.perfect_clear {
         value += weights.perfect_clear;
@@ -757,27 +883,73 @@ pub fn leaf_value_with_hold(
     let mult_scale = 1.0 + weights.height_mult_scale * (multiplier - 1.0).max(0.0);
     let c_over = (features.center_height - 10.0).max(0.0);
 
+    let midgame = if weights.midgame_pattern != 0.0
+        || weights.midgame_setup != 0.0
+        || weights.stack_style != 0.0
+        || weights.donation_hole_relief != 0.0
+        || weights.parity != 0.0
+    {
+        Some(crate::midgame::analyse_midgame(
+            board,
+            &heights,
+            &features,
+            t_available,
+        ))
+    } else {
+        None
+    };
+
+    let relief = weights.donation_hole_relief.clamp(0.0, 1.0);
+    let eff_holes = midgame
+        .map_or(features.holes, |m| {
+            (features.holes - relief * m.hole_relief_holes).max(0.0)
+        });
+    let eff_hole_cover = midgame
+        .map_or(features.hole_cover, |m| {
+            (features.hole_cover - relief * m.hole_relief_cover).max(0.0)
+        });
+    let eff_hole_rows = midgame
+        .map_or(features.hole_rows, |m| {
+            (features.hole_rows - relief * m.hole_relief_rows).max(0.0)
+        });
+    let eff_garbage_cover = midgame
+        .map_or(features.garbage_cover, |m| {
+            (features.garbage_cover - relief * m.garbage_cover_relief).max(0.0)
+        });
+    let eff_well_depth = midgame
+        .map_or(features.well_depth, |m| {
+            features.well_depth.max(relief * m.restored_well_depth)
+        });
+
     let mut value = height_risk
         * mult_scale
         * (weights.max_height * features.max_height
             + weights.height_sq * features.height_sq
             + weights.danger_height * features.danger_height)
         + readiness_scale
-            * (weights.quad_ready * features.quad_ready + weights.well_depth * features.well_depth)
-        + weights.holes * features.holes
-        + weights.hole_cover * features.hole_cover
-        + weights.hole_rows * features.hole_rows
+            * (weights.quad_ready * features.quad_ready + weights.well_depth * eff_well_depth)
+        + weights.holes * eff_holes
+        + weights.hole_cover * eff_hole_cover
+        + weights.hole_rows * eff_hole_rows
         + weights.bumpiness * features.bumpiness
         + weights.bumpiness_sq * features.bumpiness_sq
         + weights.row_transitions * features.row_transitions
         + weights.col_transitions * features.col_transitions
         + weights.extra_wells * features.extra_wells
-        + weights.garbage_cover * features.garbage_cover
+        + weights.garbage_cover * eff_garbage_cover
         + weights.center_height * c_over * c_over * mult_scale
         + weights.downstack_urgency
             * features.garbage_rows
             * (features.max_height - 8.0).max(0.0)
             * mult_scale;
+
+    if let Some(m) = midgame {
+        value += readiness_scale
+            * (weights.midgame_pattern * m.pattern_score
+                + weights.midgame_setup * m.setup_potential
+                + weights.stack_style * m.stack_style_score);
+        value += weights.parity * m.parity_imbalance;
+    }
 
     if features.well_in_center {
         value += weights.well_center_penalty * readiness_scale;
@@ -793,7 +965,14 @@ pub fn leaf_value_with_hold(
     value += weights.danger_projected * over * over * mult_scale;
     value += weights.garbage_rows * features.garbage_rows;
 
-    let t_slot_val = t_slot_cutout_with_heights(board, &heights, t_available, weights);
+    let t_slot_val = if weights.midgame_pattern != 0.0 {
+        // `midgame_pattern` already scores all open, roofed, donation, and
+        // multi-T slots without double-counting the legacy 1-T scan.
+        0.0
+    } else {
+        t_slot_cutout_with_heights(board, &heights, t_available, weights)
+    };
+    let has_t_opportunity = t_slot_val > 0.0 || midgame.is_some_and(|m| m.pattern_score > 0.4);
     let charge = f64::from(surge_charge_from_streak(context.b2b_streak));
     let convert_prob = ((18.0 - projected) / 8.0).clamp(0.0, 1.0);
     let growth_gate = ((14.0 - features.max_height) / 6.0).clamp(0.0, 1.0)
@@ -807,9 +986,9 @@ pub fn leaf_value_with_hold(
     let next_charge = f64::from(surge_charge_from_streak(context.b2b_streak + 1));
     let delta_surge = (next_charge - charge).max(0.0);
     if delta_surge > 0.0 && growth_gate > 0.0 {
-        let opportunity = if t_slot_val > 0.0 {
+        let opportunity = if has_t_opportunity {
             1.0
-        } else if features.well_depth >= 4.0 {
+        } else if eff_well_depth >= 4.0 {
             0.7
         } else {
             0.35
@@ -1129,6 +1308,38 @@ mod tests {
         let (_, tuned_value, _) = apply_placement(&flat, &quad, &context, &tuned);
         assert_eq!(base.spin, SpinType::None);
         assert!((tuned_value.value - base.value).abs() < 1e-9);
+    }
+
+    #[test]
+    fn human_reference_penalizes_only_non_attacking_non_t_minis() {
+        let mut board = Board::new();
+        for (y, row) in [1021, 816, 1022, 768, 512].into_iter().enumerate() {
+            board.set_row(y, row);
+        }
+        let placement = crate::movegen::generate(&board, PieceKind::J)
+            .into_iter()
+            .find(|placement| {
+                placement.spin == SpinType::Mini
+                    && placement.piece.rotation == Rotation::Zero
+                    && (placement.piece.x, placement.piece.y) == (0, 0)
+            })
+            .expect("J mini from the Attax match");
+        let human = Weights::human_reference();
+        let without_penalty = Weights {
+            non_t_mini_penalty: 0.0,
+            ..human.clone()
+        };
+        for (b2b_streak, expected_penalty) in [(0, human.non_t_mini_penalty), (1, 0.0)] {
+            let context = EvalContext {
+                b2b_streak,
+                ..EvalContext::default()
+            };
+            let (_, base, _) = apply_placement(&board, &placement, &context, &without_penalty);
+            let (_, actual, _) = apply_placement(&board, &placement, &context, &human);
+            assert_eq!(actual.lines, 1);
+            assert_eq!(actual.attack, b2b_streak);
+            assert!((actual.value - base.value - expected_penalty).abs() < 1e-9);
+        }
     }
 
     #[test]

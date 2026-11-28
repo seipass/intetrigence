@@ -19,8 +19,8 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use intetrigence_bot::eval::{GARBAGE_CAP, apply_placement, leaf_value_with_hold, t_slot_lines};
 use intetrigence_bot::search::GarbageProjection;
 use intetrigence_bot::{
-    EvalContext, Movegen, Placement, RootState, SearchConfig, SearchTiming, Searcher, Weights,
-    spawn_piece,
+    EvalContext, HumanAdvisor, HumanAdvisorConfig, Movegen, Placement, RootState, SearchConfig,
+    SearchTiming, Searcher, Weights, spawn_piece,
 };
 use intetrigence_core::constants::{
     GARBAGE_INCREASE_PER_FRAME, GARBAGE_MARGIN_FRAMES, GARBAGE_SPEED_FRAMES,
@@ -83,6 +83,7 @@ fn main() {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     let mut searcher: Option<Searcher> = None;
+    let mut advisor: Option<HumanAdvisor> = None;
     let mut gpu: Option<GpuClient> = None;
 
     for line in stdin.lock().lines() {
@@ -103,7 +104,7 @@ fn main() {
                 continue;
             }
         };
-        let reply = match decide(&request, &mut searcher, &mut gpu) {
+        let reply = match decide(&request, &mut searcher, &mut advisor, &mut gpu) {
             Ok(value) => value,
             Err(error) => serde_json::json!({ "error": error }),
         };
@@ -119,6 +120,7 @@ fn main() {
 fn decide(
     request: &serde_json::Value,
     searcher: &mut Option<Searcher>,
+    advisor: &mut Option<HumanAdvisor>,
     gpu: &mut Option<GpuClient>,
 ) -> Result<serde_json::Value, String> {
     let cells = request["board"]["cells"]
@@ -364,6 +366,55 @@ fn decide(
             ))
         })
         .collect::<Result<_, String>>()?;
+    let use_human = env_usize("S2LAB_HUMAN_STYLE", 0) != 0;
+    if use_human {
+        let human = advisor.get_or_insert_with(|| {
+            let cfg = HumanAdvisorConfig {
+                search: SearchConfig {
+                    deterministic: true,
+                    depth: env_usize("S2LAB_DEPTH", 6),
+                    width: env_usize("S2LAB_WIDTH", 64),
+                    threads: env_usize("S2LAB_THREADS", 8),
+                    weights: Weights::human_reference(),
+                    ..SearchConfig::default()
+                },
+                ..HumanAdvisorConfig::default()
+            };
+            let projection = match env_usize("S2LAB_PROJECT_GARBAGE", 2) {
+                1 => GarbageProjection::Straight,
+                2 => GarbageProjection::SplitBurst,
+                _ => GarbageProjection::Stop,
+            };
+            HumanAdvisor::new(cfg).with_garbage_projection(projection)
+        });
+        if context.pieces_placed == 0 && root.board.is_empty() {
+            human.reset();
+        }
+        let dec = human
+            .decide_with_roots(&root, hold_available, roots, timing.as_ref())
+            .ok_or("human advisor found no placement")?;
+        let best = dec.best;
+        let cells: Vec<[i32; 2]> = best
+            .piece
+            .cells(best.placement.piece.rotation)
+            .iter()
+            .map(|(cx, cy)| [best.placement.piece.x + cx, best.placement.piece.y + cy])
+            .collect();
+        return Ok(serde_json::json!({
+            "cells": cells,
+            "kind": format!("{:?}", best.piece),
+            "rotation": rotation_name(best.placement.piece.rotation),
+            "x": best.placement.piece.x,
+            "y": best.placement.piece.y,
+            "usedHold": best.hold,
+            "spinEntry": best.placement.spin_entry,
+            "depth": dec.depth,
+            "width": dec.width,
+            "nodes": dec.nodes,
+            "label": dec.label,
+        }));
+    }
+
     let use_gpu = env_usize("S2LAB_GPU", 0) != 0;
     if use_gpu {
         let cfg = searcher.config();

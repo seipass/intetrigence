@@ -9,6 +9,8 @@
 
 ## 実行
 
+環境変数 `S2LAB_HUMAN_STYLE=1` を設定すると `intetrigence-human` を使い、JSONL の `settings.intetrigenceSearch.profile` に記録する。再検証と再開でも同じ値を指定する。
+
 ```sh
 bun adapters/s2lab/run-match.mjs --games 1 --seed 9001 --max-locks 60 --out out/lab-smoke.jsonl
 bun adapters/s2lab/run-match.mjs --verify --seed 9001 --max-locks 60 --out out/lab-smoke.jsonl

@@ -20,21 +20,33 @@
 
 #![forbid(unsafe_code)]
 
+pub mod advisor;
+pub mod dpc;
 pub mod eval;
+pub mod midgame;
 pub mod movegen;
+pub mod opener;
+pub mod pc_solver;
 pub mod play;
 pub mod search;
+pub mod template;
 
+pub use advisor::{HumanAdvisor, HumanAdvisorConfig, HumanDecision, StrategyPhase};
+pub use dpc::{DpcDecision, DpcEntry, DpcFamily, dpc_catalog, select_dpc_move};
 pub use eval::{
     EvalContext, Features, Reward, Weights, analyse, apply_placement, features, leaf_value,
     t_slot_cutout,
 };
+pub use midgame::{MidgamePattern, MidgameReport, TSlotCandidate, analyse_midgame, scan_t_slots};
 pub use movegen::{
     ActionSeq, Arrival, Movegen, Placement, State, generate, generate_from, reachable_states,
     spawn_piece, unique_by_cells,
 };
+pub use opener::{OpenerDecision, OpenerEntry, OpenerFamily, opener_catalog, select_opener_move};
+pub use pc_solver::{PcSolution, PcSolverConfig, solve_pc};
 pub use play::{GameReport, SearchStats, play_game, play_game_with_garbage, play_game_with_setup};
 pub use search::{
     Candidate, MAX_THREADS, Move, PieceSequence, RootState, SearchConfig, SearchResult,
     SearchTiming, Searcher,
 };
+pub use template::{PieceGoal, StagePlan, TemplatePhase, TemplateStage, plan_stage};

@@ -49,6 +49,12 @@ if (!["auto", "gpu", "rust"].includes(values["attax-engine"])) {
   throw new Error(`invalid --attax-engine: ${values["attax-engine"]} (expected auto, gpu, or rust)`);
 }
 
+const attaxForm = process.env.ATTAX_LAB_ENGINE ?? "basic";
+if (!["basic", "persistent"].includes(attaxForm)) {
+  throw new Error("ATTAX_LAB_ENGINE must be basic or persistent");
+}
+const usePersistentAttax = attaxForm === "persistent";
+
 const hasGpu = existsSync(resolve(ATTAX_DIR, "tools/s2-lab/gpu-player.ts"));
 const hasRust = existsSync(resolve(ATTAX_DIR, "tools/s2-lab/attax-player.ts"));
 const attaxMode =
@@ -60,6 +66,9 @@ const attaxMode =
         : (() => { throw new Error(`no supported s2-lab player found in ${ATTAX_DIR}`); })()
     : values["attax-engine"];
 
+if (usePersistentAttax && attaxMode !== "gpu") {
+  throw new Error("ATTAX_LAB_ENGINE=persistent requires --attax-engine gpu");
+}
 process.env.ATTAX_S2_STOCK_POTENTIAL = "1";
 process.env.ATTAX_S2_SOLVENCY = "0";
 
@@ -112,16 +121,21 @@ if (attaxMode === "rust") {
   const labDecision = await import(pathToFileURL(resolve(ATTAX_DIR, "tools/s2-lab/lab-decision.ts")).href);
   cellKey = labDecision.cellKey;
   placementCells = labDecision.placementCells;
-  const gpuInfo = await gpuPlayer.gpuEngineInfo();
-  closeGpuRuntime = () => gpuPlayer.closeGpuEngine();
+  if (usePersistentAttax && !gpuPlayer.gpuPersistentEngineInfo) {
+    throw new Error("ATTAX_DIR does not support the persistent GPU engine");
+  }
+  if (usePersistentAttax) process.env.ATTAX_GPU_G = String(attaxWidth);
+  const gpuInfo = await (usePersistentAttax
+    ? gpuPlayer.gpuPersistentEngineInfo()
+    : gpuPlayer.gpuEngineInfo());
+  closeGpuRuntime = usePersistentAttax ? gpuPlayer.closePersistentGpuEngine : gpuPlayer.closeGpuEngine;
   if (values.verify) closeGpuRuntime();
   attaxSha256 = await sha256(gpuInfo.runnerPath);
   const shaderHash = createHash("sha256");
-  for (const rel of [
-    "gpu/shaders/bpmg_b1.spv",
-    "gpu/shaders/expand_s25_noba.spv",
-    "gpu/shaders/MANIFEST.sha256",
-  ]) {
+  const shaderPaths = usePersistentAttax
+    ? ["gpu/shaders/pfl_r15_serve.spv", "gpu/shaders/MANIFEST.sha256"]
+    : ["gpu/shaders/bpmg_b1.spv", "gpu/shaders/expand_s25_noba.spv", "gpu/shaders/MANIFEST.sha256"];
+  for (const rel of shaderPaths) {
     shaderHash.update(`${rel}\0${await sha256(resolve(ATTAX_DIR, rel))}\0`);
   }
   attaxShadersSha256 = shaderHash.digest("hex");
@@ -132,9 +146,14 @@ if (attaxMode === "rust") {
     version: String(attaxPkg.version ?? "unknown"),
     device: gpuInfo.device,
     tablesSha256: gpuInfo.tablesSha256,
-    ...(process.env.ATTAX_GPU_RUNNER ? { runnerOverride: true } : {}),
+    ...(usePersistentAttax ? { form: attaxForm } : {}),
+    ...((usePersistentAttax ? process.env.ATTAX_PFSERVE : process.env.ATTAX_GPU_RUNNER)
+      ? { runnerOverride: true }
+      : {}),
   };
-  createAttax = async () => labDecision.wrapGpuDecider(await gpuPlayer.createDefaultGpuDecider());
+  createAttax = async () => labDecision.wrapGpuDecider(await (usePersistentAttax
+    ? gpuPlayer.createDefaultPersistentGpuDecider()
+    : gpuPlayer.createDefaultGpuDecider()));
 }
 function integer(value, name, minimum, maximum = Number.MAX_SAFE_INTEGER) {
   const number = Number(value);
@@ -171,6 +190,8 @@ const attackProfile = integer(process.env.S2LAB_ATTACK_PROFILE ?? "6", "S2LAB_AT
 process.env.S2LAB_ATTACK_PROFILE = String(attackProfile);
 const useGpu = integer(process.env.S2LAB_GPU ?? "0", "S2LAB_GPU", 0, 1);
 process.env.S2LAB_GPU = String(useGpu);
+const humanStyle = integer(process.env.S2LAB_HUMAN_STYLE ?? "0", "S2LAB_HUMAN_STYLE", 0, 1);
+process.env.S2LAB_HUMAN_STYLE = String(humanStyle);
 const framesPerLock = 60 / pps;
 if (!Number.isSafeInteger(framesPerLock) || framesPerLock < 1) {
   throw new Error(`unsupported fixed Lab lock cadence: ${pps} PPS`);
@@ -212,8 +233,9 @@ const settings = {
     width: Number(process.env.S2LAB_WIDTH),
     threads: Number(process.env.S2LAB_THREADS),
     ...(projectGarbage ? { projectGarbage: projectGarbage === 1 ? true : "split-burst" } : {}),
-    ...(attackProfile ? { attackProfile } : {}),
-    ...(useGpu ? { gpu: true } : {}),
+    ...(humanStyle ? { profile: "intetrigence-human" } : {}),
+    ...(attackProfile && (!humanStyle || attackProfile === 5) ? { attackProfile } : {}),
+    ...(useGpu && !humanStyle ? { gpu: true } : {}),
   },
   attaxEngine: identity,
   attaxSha256,

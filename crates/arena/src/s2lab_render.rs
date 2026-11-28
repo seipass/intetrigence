@@ -324,6 +324,7 @@ fn render_game(
         fps: options.fps,
         width: 1280,
         height: 720,
+        frames_per_turn: None,
         end_card_seconds: options.end_card_seconds,
         max_turns: None,
         progress_every: 0,
@@ -332,6 +333,7 @@ fn render_game(
         header: &game.header,
         options: &draw_options,
         result: Some(&game.result),
+        series: None,
     };
     let mut canvas = Canvas::new(1280, 720);
     let mut frames = 0u64;
@@ -589,6 +591,14 @@ fn empty_state() -> PlayerState {
         lines: 0,
         attack_total: 0,
         think_ms: 0.0,
+        pattern: None,
+        stack_style: None,
+        tsd_count: 0,
+        tst_count: 0,
+        quad_count: 0,
+        pc_count: 0,
+        last_clear: String::new(),
+        last_clear_age: 0,
     }
 }
 

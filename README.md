@@ -34,7 +34,7 @@ cargo run --release -p intetrigence-arena --bin arena -- render --replay out/loc
 | `crates/tbp/` | Tetris Bot Protocol のホスト |
 | `adapters/` | 外部ボット接続と互換パッチ |
 
-[現行計画](PLAN.md) · [S2 仕様](docs/s2-spec.md) · [Rust レフェリー](docs/arena.md) · [シード台帳](docs/seed-registry.md) · [リポジトリ監査](docs/repository-audit.md)
+[現行計画](PLAN.md) · [人間参考AI設計](docs/human-reference-ai.md) · [S2 仕様](docs/s2-spec.md) · [Rust レフェリー](docs/arena.md) · [シード台帳](docs/seed-registry.md) · [リポジトリ監査](docs/repository-audit.md)
 
 ## ライセンス
 
